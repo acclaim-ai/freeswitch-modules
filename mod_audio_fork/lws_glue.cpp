@@ -1156,10 +1156,13 @@ extern "C" {
   
     if (!tech_pvt) return SWITCH_STATUS_FALSE;
 
+    // under the lock, so that a fork_frame in progress queues its audio before the shutdown starts
+    switch_mutex_lock(tech_pvt->mutex);
     tech_pvt->graceful_shutdown = 1;
 
     drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
     if (pAudioPipe) pAudioPipe->do_graceful_shutdown();
+    switch_mutex_unlock(tech_pvt->mutex);
 
     return SWITCH_STATUS_SUCCESS;
   }
@@ -1173,7 +1176,8 @@ extern "C" {
     if (!tech_pvt || tech_pvt->audio_paused || tech_pvt->graceful_shutdown) return SWITCH_TRUE;
     
     if (switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
-      if (!tech_pvt->pAudioPipe) {
+      // check graceful_shutdown again: it may have been set since the check above
+      if (!tech_pvt->pAudioPipe || tech_pvt->graceful_shutdown) {
         switch_mutex_unlock(tech_pvt->mutex);
         return SWITCH_TRUE;
       }

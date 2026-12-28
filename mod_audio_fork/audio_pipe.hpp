@@ -1,6 +1,7 @@
 #ifndef __AUDIO_PIPE_HPP__
 #define __AUDIO_PIPE_HPP__
 
+#include <atomic>
 #include <string>
 #include <list>
 #include <mutex>
@@ -151,7 +152,8 @@ namespace drachtio {
     log_emit_function m_logger;
     std::string m_username;
     std::string m_password;
-    bool m_gracefulShutdown;
+    std::atomic<bool> m_gracefulShutdown;   // set by the API thread, read by the lws thread
+    bool m_gracefulShutdownFrameSent;       // lws thread only
     bool m_bidirectional_audio_stream;
     std::queue<std::vector<uint8_t>> m_binary_packet_queue;
   };
