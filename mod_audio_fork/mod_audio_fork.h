@@ -41,6 +41,10 @@ struct private_data {
 	// from the module's single shared lws service thread - blocking that thread on
 	// `mutex` would stall WebSocket I/O for every other concurrent call.
 	switch_mutex_t *playout_mutex;
+	// Guards streamingPreBuffer and bidirectional_audio_resampler, which the lws service
+	// thread fills and the media thread flushes at the end of a reply. Never wait for
+	// `mutex` while holding it, and never wait for it on the media thread (trylock).
+	switch_mutex_t *prebuffer_mutex;
 	char sessionId[MAX_SESSION_ID];
   char bugname[MAX_BUG_LEN+1];
   SpeexResamplerState *resampler;
@@ -68,6 +72,8 @@ struct private_data {
   void *streamingPlayoutBuffer;
   void *streamingPreBuffer;
   int streamingPreBufSize;
+  switch_time_t preBufferLastRx; // when audio was last added to streamingPreBuffer
+  int playoutActive;             // the last frame was filled from streamingPlayoutBuffer
   uint8_t set_aside_byte;
   int has_set_aside_byte;
   int downscale_factor;

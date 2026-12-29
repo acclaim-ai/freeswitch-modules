@@ -81,6 +81,7 @@ static void log_mallinfo_if_due(const char* event) {
 #define AUDIO_MARKER 0xFFFF
 #define OPUS_MAX_DECODE_SAMPLES 5760 /* 120ms at 48kHz - max OPUS frame */
 #define MAX_MARKS (30)
+#define PREBUFFER_IDLE_USEC (100 * 1000) /* no new audio for this long: play what the prebuffer holds */
 
 namespace {
   static const char *requestedBufferSecs = std::getenv("MOD_AUDIO_FORK_BUFFER_SECS");
@@ -101,12 +102,122 @@ namespace {
     return false;
   }
 
+  struct MutexGuard {
+    explicit MutexGuard(switch_mutex_t* m) : mutex(m) { switch_mutex_lock(mutex); }
+    ~MutexGuard() { switch_mutex_unlock(mutex); }
+    MutexGuard(const MutexGuard&) = delete;
+    MutexGuard& operator=(const MutexGuard&) = delete;
+    switch_mutex_t* mutex;
+  };
+
+  // Converts the prebuffered samples to the codec rate. Samples that do not fill a whole
+  // downsampling step are taken off the prebuffer and returned in `leftover`.
+  // The caller holds prebuffer_mutex.
+  bool convertPreBuffer(private_t* tech_pvt, CircularBuffer_t* cBuffer, std::vector<int16_t>& out, std::vector<uint16_t>& leftover) {
+    // Check for downsampling factor
+    size_t downsample_factor = tech_pvt->downscale_factor;
+
+    // Calculate the number of samples that can be evenly divided by the downsample factor
+    size_t numCompleteSamples = (cBuffer->size() / downsample_factor) * downsample_factor;
+
+    // Handle leftover samples
+    size_t numLeftoverSamples = cBuffer->size() - numCompleteSamples;
+    if (numLeftoverSamples > 0) {
+        leftover.assign(cBuffer->end() - numLeftoverSamples, cBuffer->end());
+        cBuffer->resize(numCompleteSamples);
+        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Temporarily removing %u leftover samples due to downsampling.\n", numLeftoverSamples);
+    }
+
+    // resample if necessary
+    try {
+      if (tech_pvt->bidirectional_audio_resampler) {
+        // Improvement: Use assign to convert circular buffer to vector for resampling
+        std::vector<int16_t> in;
+        in.assign(cBuffer->begin(), cBuffer->end());
+        out.resize(in.size() * 6); // max upsampling would be from 8k -> 48k
+
+        spx_uint32_t in_len = in.size();
+        spx_uint32_t out_len = out.size();
+
+        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resampling %u samples into a buffer that can hold %u samples\n", in.size(), out_len);
+
+        speex_resampler_process_interleaved_int(tech_pvt->bidirectional_audio_resampler, in.data(), &in_len, out.data(), &out_len);
+
+        // Resize the output buffer to match the output length from resampler
+        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resizing output buffer from %u to %u samples\n", in.size(), out_len);
+
+        out.resize(out_len);
+      }
+      else {
+        // If no resampling is needed, copy the data from the prebuffer to the output buffer
+        out.assign(cBuffer->begin(), cBuffer->end());
+      }
+    } catch (const std::exception& e) {
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error resampling incoming binary message: %s\n", e.what());
+      return false;
+    } catch (...) {
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error resampling incoming binary message\n");
+      return false;
+    }
+    return true;
+  }
+
+  void appendToPlayout(CircularBuffer_t* playoutBuffer, const std::vector<int16_t>& out) {
+    // Resize the buffer if necessary
+    if (playoutBuffer->capacity() - playoutBuffer->size() < out.size()) {
+      size_t newCapacity = playoutBuffer->size() + std::max(out.size(), (size_t)BUFFER_GROW_SIZE);
+      playoutBuffer->set_capacity(newCapacity);
+    }
+    playoutBuffer->insert(playoutBuffer->end(), out.begin(), out.end());
+  }
+
+  // The prebuffer is only moved to the playout buffer in blocks of streamingPreBufSize, so
+  // the end of a reply that does not fill a block would wait there until the next reply.
+  // Called on the media thread, with tech_pvt->mutex held, when the playout buffer cannot
+  // fill the next frame: if audio is playing, the rest follows at once, without a gap. If
+  // not, a new reply may be starting, so the prebuffer is left to fill up unless no audio
+  // has come in for a while.
+  void flushPreBuffer(private_t* tech_pvt, CircularBuffer_t* playoutBuffer) {
+    if (switch_mutex_trylock(tech_pvt->prebuffer_mutex) != SWITCH_STATUS_SUCCESS) return;
+    CircularBuffer_t* cBuffer = static_cast<CircularBuffer_t*>(tech_pvt->streamingPreBuffer);
+    if (cBuffer && cBuffer->size() >= (size_t) tech_pvt->downscale_factor &&
+      (tech_pvt->playoutActive || switch_micro_time_now() - tech_pvt->preBufferLastRx >= PREBUFFER_IDLE_USEC)) {
+      try {
+        std::vector<int16_t> out;
+        std::vector<uint16_t> leftover;
+        if (convertPreBuffer(tech_pvt, cBuffer, out, leftover)) {
+          appendToPlayout(playoutBuffer, out);
+        }
+        cBuffer->clear();
+        cBuffer->insert(cBuffer->end(), leftover.begin(), leftover.end());
+      } catch (const std::exception& e) {
+        cBuffer->clear();
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%u) Error flushing the prebuffer: %s\n", tech_pvt->id, e.what());
+      }
+    }
+    switch_mutex_unlock(tech_pvt->prebuffer_mutex);
+  }
+
+  // Drops the prebuffered audio when playback is stopped, so that flushPreBuffer does not
+  // play it. Markers stay: they are matched by count with the queues of mark names.
+  void dropPreBufferedAudio(private_t* tech_pvt) {
+    MutexGuard guard(tech_pvt->prebuffer_mutex);
+    CircularBuffer_t* cBuffer = static_cast<CircularBuffer_t*>(tech_pvt->streamingPreBuffer);
+    if (!cBuffer) return;
+    size_t markers = tech_pvt->pVecMarksInUse ? std::count(cBuffer->begin(), cBuffer->end(), (uint16_t) AUDIO_MARKER) : 0;
+    cBuffer->clear();
+    cBuffer->insert(cBuffer->end(), markers, (uint16_t) AUDIO_MARKER);
+  }
+
   /* Forward declaration */
   switch_status_t processIncomingBinary(private_t* tech_pvt, switch_core_session_t* session, const char* message, size_t dataLength);
 
   /* OPUS frame duration in samples at 48kHz for 20ms frames */
   #define OPUS_FRAME_SAMPLES 960
   switch_status_t processIncomingBinary(private_t* tech_pvt, switch_core_session_t* session, const char* message, size_t dataLength) {
+    MutexGuard guard(tech_pvt->prebuffer_mutex);
+    if (!tech_pvt->streamingPreBuffer) return SWITCH_STATUS_SUCCESS; // session was torn down
+
     std::vector<uint8_t> data;
 
     // Prepend the set-aside byte if there is one
@@ -159,6 +270,7 @@ namespace {
 
     // Append the data to the prebuffer
     cBuffer->insert(cBuffer->end(), data_uint16, data_uint16 + numSamples);
+    tech_pvt->preBufferLastRx = switch_micro_time_now();
     //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Appended %zu 16-bit samples to the prebuffer.\n", numSamples);
 
     // if we haven't reached threshold amount of prebuffered data, return
@@ -172,53 +284,9 @@ namespace {
     // after initial pre-buffering, rachet down the threshold to 40ms
     tech_pvt->streamingPreBufSize = 320 * tech_pvt->downscale_factor * 2;
 
-    // Check for downsampling factor
-    size_t downsample_factor = tech_pvt->downscale_factor;
-
-    // Calculate the number of samples that can be evenly divided by the downsample factor
-    size_t numCompleteSamples = (cBuffer->size() / downsample_factor) * downsample_factor;
-
-    // Handle leftover samples
-    std::vector<uint16_t> leftoverSamples;
-    size_t numLeftoverSamples = cBuffer->size() - numCompleteSamples;
-    if (numLeftoverSamples > 0) {
-        leftoverSamples.assign(cBuffer->end() - numLeftoverSamples, cBuffer->end());
-        cBuffer->resize(numCompleteSamples);
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Temporarily removing %u leftover samples due to downsampling.\n", numLeftoverSamples);
-    }
-
-    // resample if necessary
     std::vector<int16_t> out;
-    try {
-      if (tech_pvt->bidirectional_audio_resampler) {
-        // Improvement: Use assign to convert circular buffer to vector for resampling
-        std::vector<int16_t> in;
-        in.assign(cBuffer->begin(), cBuffer->end()); 
-        out.resize(in.size() * 6); // max upsampling would be from 8k -> 48k
-
-        spx_uint32_t in_len = in.size();
-        spx_uint32_t out_len = out.size();
-
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resampling %u samples into a buffer that can hold %u samples\n", in.size(), out_len);
-
-        speex_resampler_process_interleaved_int(tech_pvt->bidirectional_audio_resampler, in.data(), &in_len, out.data(), &out_len);
-
-        // Resize the output buffer to match the output length from resampler
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resizing output buffer from %u to %u samples\n", in.size(), out_len);
-
-        out.resize(out_len);
-      }
-      else {
-        // If no resampling is needed, copy the data from the prebuffer to the output buffer
-        out.assign(cBuffer->begin(), cBuffer->end());
-      }
-    } catch (const std::exception& e) {
-      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error resampling incoming binary message: %s\n", e.what());
-      return SWITCH_STATUS_FALSE;
-    } catch (...) {
-      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error resampling incoming binary message\n");
-      return SWITCH_STATUS_FALSE;
-    }
+    std::vector<uint16_t> leftoverSamples;
+    if (!convertPreBuffer(tech_pvt, cBuffer, out, leftoverSamples)) return SWITCH_STATUS_FALSE;
 
     if (nullptr != tech_pvt->mutex && switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
       CircularBuffer_t *playoutBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
@@ -231,15 +299,7 @@ namespace {
       }
 
       try {
-        // Resize the buffer if necessary
-        if (playoutBuffer->capacity() - playoutBuffer->size() < out.size()) {
-          size_t newCapacity = playoutBuffer->size() + std::max(out.size(), (size_t)BUFFER_GROW_SIZE);
-          playoutBuffer->set_capacity(newCapacity);
-          //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resized playout buffer to new capacity: %zu\n", newCapacity);
-        }
-        // Push the data into the buffer.
-        playoutBuffer->insert(playoutBuffer->end(), out.begin(), out.end());
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Appended %zu 16-bit samples to the playout buffer.\n", out.size());
+        appendToPlayout(playoutBuffer, out);
       } catch (const std::exception& e) {
         switch_mutex_unlock(tech_pvt->mutex);
         cBuffer->clear();
@@ -397,6 +457,7 @@ namespace {
         switch_channel_set_flag_value(channel, CF_BREAK, 2);
 
         // this will dump buffered incoming audio
+        dropPreBufferedAudio(tech_pvt);
         tech_pvt->clear_bidirectional_audio_buffer = true;
       }
       else if (0 == type.compare("mark")) {
@@ -633,6 +694,7 @@ namespace {
 
     switch_mutex_init(&tech_pvt->mutex, SWITCH_MUTEX_NESTED, switch_core_session_get_pool(session));
     switch_mutex_init(&tech_pvt->playout_mutex, SWITCH_MUTEX_NESTED, switch_core_session_get_pool(session));
+    switch_mutex_init(&tech_pvt->prebuffer_mutex, SWITCH_MUTEX_NESTED, switch_core_session_get_pool(session));
 
     /* For OPUS encoding, force resampler target to 48kHz */
     int resamplerTarget = desiredSampling;
@@ -766,10 +828,10 @@ namespace {
       switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "(%u) bidirectional resampler DESTROYED live=%ld\n",
         tech_pvt->id, --g_resampler_live);
     }
-    // tech_pvt->mutex and tech_pvt->playout_mutex are pool-owned (switch_mutex_init(...,
+    // tech_pvt->mutex, playout_mutex and prebuffer_mutex are pool-owned (switch_mutex_init(...,
     // session_pool)) - APR destroys them automatically, safely, when the session pool
     // itself is destroyed (properly serialized behind session->rwlock). Destroying
-    // either manually here would race any in-flight processIncomingMessage call that's
+    // any of them manually here would race any in-flight processIncomingMessage call that's
     // about to lock it (it's protected against the session disappearing via
     // switch_core_session_locate, but not against fork_session_cleanup running
     // concurrently on the session's own thread), so they're left for the pool to clean
@@ -1092,8 +1154,11 @@ extern "C" {
     // (see destroy_tech_pvt), trylock always succeeds even after teardown - without
     // this lock, destroy_tech_pvt's delete of those buffers races any such reader,
     // giving either a use-after-free or (once nulled) a null deref.
+    // prebuffer_mutex too: processIncomingBinary fills streamingPreBuffer under that one.
     switch_mutex_lock(tech_pvt->mutex);
+    switch_mutex_lock(tech_pvt->prebuffer_mutex);
     destroy_tech_pvt(tech_pvt);
+    switch_mutex_unlock(tech_pvt->prebuffer_mutex);
     switch_mutex_unlock(tech_pvt->mutex);
 
     g_fork_cleanup_threads.fetch_add(1, std::memory_order_relaxed);
@@ -1356,6 +1421,7 @@ extern "C" {
       if (tech_pvt->clear_bidirectional_audio_buffer) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "(%u) dub_speech_frame - clearing buffer\n", tech_pvt->id); 
         cBuffer->clear();
+        tech_pvt->playoutActive = 0;
         tech_pvt->clear_bidirectional_audio_buffer = false;
 
         // send "mark" event for any queued markers
@@ -1395,8 +1461,11 @@ extern "C" {
         int16_t data[SWITCH_RECOMMENDED_BUFFER_SIZE];
         memset(data, 0, sizeof(data));
 
+        if (cBuffer->size() < rframe->samples) flushPreBuffer(tech_pvt, cBuffer);
+
         /* rframe->samples is per-channel count (e.g. 960 for 48kHz/20ms) */
         int samplesToCopy = std::min(static_cast<int>(cBuffer->size()), static_cast<int>(rframe->samples));
+        tech_pvt->playoutActive = samplesToCopy == static_cast<int>(rframe->samples);
 
         //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "(%u) dub_speech_frame - samples to copy %u\n", tech_pvt->id, samplesToCopy); 
 
@@ -1510,7 +1579,9 @@ extern "C" {
       CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
       if (cBuffer != nullptr) {
         cBuffer->clear();
+        tech_pvt->playoutActive = 0;
       }
+      dropPreBufferedAudio(tech_pvt);
       switch_mutex_unlock(tech_pvt->mutex);
     }
     return SWITCH_STATUS_SUCCESS;
