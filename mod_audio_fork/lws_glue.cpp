@@ -683,8 +683,10 @@ namespace {
     }
     size_t minFreespace = samplesPerPacket * channels * sizeof(int16_t);
 
+    const bool timestamp_header = switch_true(switch_channel_get_variable(channel, "AUDIO_FORK_TIMESTAMP_HEADER"));
+
     drachtio::AudioPipe* ap = new drachtio::AudioPipe(tech_pvt->sessionId, host, port, path, sslFlags, 
-      buflen, minFreespace, username, password, bugname, bidirectional_audio_stream_enable, eventCallback);
+      buflen, minFreespace, username, password, bugname, bidirectional_audio_stream_enable, timestamp_header, eventCallback);
     if (!ap) {
       switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error allocating AudioPipe\n");
       return SWITCH_STATUS_FALSE;
@@ -1233,6 +1235,8 @@ extern "C" {
   }
 
   switch_bool_t fork_frame(switch_core_session_t *session, switch_media_bug_t *bug) {
+    // first, so that no wait or encoding below is left out of the delay measured from it
+    const uint64_t received_us = drachtio::AudioPipe::wallClockUs();
     private_t* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
     size_t inuse = 0;
     bool dirty = false;
@@ -1312,7 +1316,7 @@ extern "C" {
                 int opus_bytes = opus_encode((OpusEncoder*)tech_pvt->opus_encoder,
                   tech_pvt->opus_encode_buf, OPUS_FRAME_SAMPLES, opus_pkt, sizeof(opus_pkt));
                 if (opus_bytes > 0) {
-                  pAudioPipe->queueBinaryPacket(opus_pkt, opus_bytes);
+                  pAudioPipe->queueBinaryPacket(opus_pkt, opus_bytes, received_us);
                 } else if (opus_bytes < 0) {
                   switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                     "(%u) OPUS encode error: %s\n", tech_pvt->id, opus_strerror(opus_bytes));
@@ -1351,7 +1355,7 @@ extern "C" {
           switch_status_t rv = switch_core_media_bug_read(bug, &frame, SWITCH_TRUE);
           if (rv != SWITCH_STATUS_SUCCESS) break;
           if (frame.datalen) {
-            pAudioPipe->binaryWritePtrAdd(frame.datalen);
+            pAudioPipe->binaryWritePtrAdd(frame.datalen, received_us);
             frame.buflen = available = pAudioPipe->binarySpaceAvailable();
             frame.data = pAudioPipe->binaryWritePtr();
             dirty = true;
@@ -1380,7 +1384,7 @@ extern "C" {
                 &out_len);
 
               if (out_len > 0) {
-                pAudioPipe->binaryWritePtrAdd(out_len * bytes_per_sample);
+                pAudioPipe->binaryWritePtrAdd(out_len * bytes_per_sample, received_us);
                 available = pAudioPipe->binarySpaceAvailable();
                 dirty = true;
               }

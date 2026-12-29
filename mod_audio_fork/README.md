@@ -38,6 +38,12 @@ These variables can be set on the channel (`set` in dialplan) before calling `uu
 | `AUDIO_FORK_OPUS_COMPLEXITY` | 0–10 | 6 | Encoder effort. Higher = better quality at same bitrate, more CPU. 4–6 recommended for VoIP. |
 | `AUDIO_FORK_OPUS_APPLICATION` | voip / audio / lowdelay | voip | `voip` — optimized for speech. `audio` — better for music/mixed content. `lowdelay` — lowest latency. |
 
+##### Timestamp header
+
+| Variable | Values | Default | Description |
+|----------|--------|---------|-------------|
+| `AUDIO_FORK_TIMESTAMP_HEADER` | true / false | false | Put a [timestamp header](#timestamp-header-1) in front of the audio in every outgoing binary message. Turn it on only when the server can read it: another server takes the header for audio. |
+
 Example (dialplan):
 ```xml
 <action application="set" data="MOD_AUDIO_FORK_ALLOW_SELFSIGNED=true"/>
@@ -115,6 +121,22 @@ Closes websocket connection and detaches media bug, optionally sending a final t
 - **Text frame** (first): metadata JSON
 - **Binary frames** (outgoing): Raw OPUS packets, one per WebSocket message (20ms frames at 48kHz)
 - **Binary frames** (incoming/bidirectional): Raw OPUS packets, one per WebSocket message
+
+#### Timestamp header
+With `AUDIO_FORK_TIMESTAMP_HEADER=true`, every outgoing binary message that carries audio starts with a 20-byte header, in PCM and OPUS mode. The WebSocket upgrade request then carries `x-audio-fork-timestamp-header: 2`, the header version, so the server knows before the first message. All fields are big-endian:
+
+| Offset | Type | Field |
+|--------|------|-------|
+| 0 | u8 | version, `2` |
+| 1 | u8 | header length in bytes, `20`; the audio starts there |
+| 2 | u16 | reserved, `0` |
+| 4 | u64 | receive time, epoch microseconds: when FreeSWITCH gave the module the newest frame in the message |
+| 12 | u64 | send time, epoch microseconds: just before the message was written to the WebSocket |
+
+- Both times are the host's wall clock (`CLOCK_REALTIME`), so comparing them with another host's clock depends on clock sync. The difference between them does not: it is the time the audio spent in the module.
+- The receive time is taken before the module encodes, resamples or queues the frame. What happens earlier, in the network or in FreeSWITCH's jitter buffer, is not in it.
+- A PCM message can hold several frames if the WebSocket was busy; an OPUS message holds one packet, stamped with the frame that completed it.
+- The zero length message of a graceful shutdown has no header.
 
 ### Build dependencies
 
