@@ -611,8 +611,19 @@ namespace {
     
     size_t buflen = LWS_PRE + (FRAME_SIZE_8000 * desiredSampling / 8000 * channels * 1000 / RTP_PACKETIZATION_PERIOD * nAudioBufferSecs);
 
+    // The least free space fork_frame needs: one whole frame as it lands in the send buffer,
+    // i.e. at the target rate and in all channels. decoded_bytes_per_packet alone is one packet
+    // at the codec rate in mono, and switch_core_media_bug_read() only checks buflen against that
+    // before it writes a stereo frame of twice the size.
+    size_t samplesPerPacket = read_impl.decoded_bytes_per_packet / sizeof(int16_t);
+    if (desiredSampling != sampling) {
+      // round up, plus one: the resampler may return one sample more than the exact ratio
+      samplesPerPacket = (samplesPerPacket * desiredSampling + sampling - 1) / sampling + 1;
+    }
+    size_t minFreespace = samplesPerPacket * channels * sizeof(int16_t);
+
     drachtio::AudioPipe* ap = new drachtio::AudioPipe(tech_pvt->sessionId, host, port, path, sslFlags, 
-      buflen, read_impl.decoded_bytes_per_packet, username, password, bugname, bidirectional_audio_stream_enable, eventCallback);
+      buflen, minFreespace, username, password, bugname, bidirectional_audio_stream_enable, eventCallback);
     if (!ap) {
       switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error allocating AudioPipe\n");
       return SWITCH_STATUS_FALSE;
@@ -1285,23 +1296,29 @@ extern "C" {
         frame.buflen = SWITCH_RECOMMENDED_BUFFER_SIZE;
         while (switch_core_media_bug_read(bug, &frame, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
           if (frame.datalen) {
-            spx_uint32_t out_len = available >> 1;  // space for samples which are 2 bytes
-            spx_uint32_t in_len = frame.samples;
+            // no room for a whole frame: drop it rather than send a cut-off one
+            bool overrun = available < pAudioPipe->binaryMinSpace();
+            if (!overrun) {
+              // speex counts both lengths per channel
+              const size_t bytes_per_sample = sizeof(spx_int16_t) * tech_pvt->channels;
+              spx_uint32_t out_len = available / bytes_per_sample;
+              spx_uint32_t in_len = frame.samples;
 
-            speex_resampler_process_interleaved_int(tech_pvt->resampler, 
-              (const spx_int16_t *) frame.data, 
-              (spx_uint32_t *) &in_len, 
-              (spx_int16_t *) ((char *) pAudioPipe->binaryWritePtr()),
-              &out_len);
+              speex_resampler_process_interleaved_int(tech_pvt->resampler,
+                (const spx_int16_t *) frame.data,
+                (spx_uint32_t *) &in_len,
+                (spx_int16_t *) ((char *) pAudioPipe->binaryWritePtr()),
+                &out_len);
 
-            if (out_len > 0) {
-              // bytes written = num samples * 2 * num channels
-              size_t bytes_written = out_len << tech_pvt->channels;
-              pAudioPipe->binaryWritePtrAdd(bytes_written);
-              available = pAudioPipe->binarySpaceAvailable();
-              dirty = true;
+              if (out_len > 0) {
+                pAudioPipe->binaryWritePtrAdd(out_len * bytes_per_sample);
+                available = pAudioPipe->binarySpaceAvailable();
+                dirty = true;
+              }
+              // input left over means the output space ran out and the rest of the frame is lost
+              overrun = in_len < frame.samples;
             }
-            if (available < pAudioPipe->binaryMinSpace()) {
+            if (overrun) {
               if (!tech_pvt->buffer_overrun_notified) {
                 tech_pvt->buffer_overrun_notified = 1;
                 switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "(%u) dropping packets!\n", 

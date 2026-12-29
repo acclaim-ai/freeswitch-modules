@@ -64,8 +64,9 @@ namespace drachtio {
     void binaryWritePtrAdd(size_t len) {
       m_audio_buffer_write_offset += len;
     }
+    // empties the buffer; audio starts after the LWS_PRE bytes that lws_write() needs for its header
     void binaryWritePtrResetToZero(void) {
-      m_audio_buffer_write_offset = 0;
+      m_audio_buffer_write_offset = LWS_PRE;
     }
     void lockAudioBuffer(void) {
       m_audio_mutex.lock();
