@@ -228,13 +228,9 @@ int AudioPipe::lws_callback(struct lws *wsi,
           return 0;
         }
 
-        // check for graceful close - send a zero length binary frame
-        if (ap->isGracefulShutdown()) {
-          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,"%s graceful shutdown - sending zero length binary frame to flush any final responses\n", ap->m_uuid.c_str());
-          std::lock_guard<std::mutex> lk(ap->m_audio_mutex);
-          int sent = lws_write(wsi, (unsigned char *) ap->m_audio_buffer + LWS_PRE, 0, LWS_WRITE_BINARY);
-          return 0;
-        }
+        // Read this before looking at the queues: no audio is added once the flag is set, so if
+        // it is set here and the queues are empty below, everything has been sent.
+        const bool gracefulShutdown = ap->isGracefulShutdown();
 
         // check for text frames to send
         {
@@ -273,7 +269,7 @@ int AudioPipe::lws_callback(struct lws *wsi,
             memcpy(buf.data() + LWS_PRE, packet.data(), pktLen);
             ap->m_binary_packet_queue.pop();
             lws_write(wsi, buf.data() + LWS_PRE, pktLen, LWS_WRITE_BINARY);
-            if (!ap->m_binary_packet_queue.empty() || ap->m_audio_buffer_write_offset > LWS_PRE) {
+            if (gracefulShutdown || !ap->m_binary_packet_queue.empty() || ap->m_audio_buffer_write_offset > LWS_PRE) {
               lws_callback_on_writable(wsi);
             }
             return 0;
@@ -291,6 +287,20 @@ int AudioPipe::lws_callback(struct lws *wsi,
                 ap->m_uuid.c_str(), datalen, sent, wsi);
             }
             ap->m_audio_buffer_write_offset = LWS_PRE;
+            // only one write per callback: come back for the zero length frame
+            if (gracefulShutdown) lws_callback_on_writable(wsi);
+            return 0;
+          }
+        }
+
+        // graceful shutdown: all queues are drained, so mark the end of the stream, once
+        if (gracefulShutdown && !ap->m_gracefulShutdownFrameSent) {
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,"%s graceful shutdown - sending zero length binary frame to flush any final responses\n", ap->m_uuid.c_str());
+          ap->m_gracefulShutdownFrameSent = true;
+          std::lock_guard<std::mutex> lk(ap->m_audio_mutex);
+          if (lws_write(wsi, (unsigned char *) ap->m_audio_buffer + LWS_PRE, 0, LWS_WRITE_BINARY) < 0) {
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,"%s graceful shutdown - failed to send zero length binary frame\n", ap->m_uuid.c_str());
+            return -1;
           }
         }
 
@@ -523,7 +533,7 @@ AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port, cons
   int sslFlags, size_t bufLen, size_t minFreespace, const char* username, const char* password, char* bugname,
   int bidirectional_audio_stream, notifyHandler_t callback) :
   m_uuid(uuid), m_host(host), m_port(port), m_path(path), m_sslFlags(sslFlags),
-  m_audio_buffer_min_freespace(minFreespace), m_audio_buffer_max_len(bufLen), m_gracefulShutdown(false),
+  m_audio_buffer_min_freespace(minFreespace), m_audio_buffer_max_len(bufLen), m_gracefulShutdown(false), m_gracefulShutdownFrameSent(false),
   m_audio_buffer_write_offset(LWS_PRE), m_recv_buf(nullptr), m_recv_buf_ptr(nullptr), m_bugname(bugname),
   m_state(LWS_CLIENT_IDLE), m_wsi(nullptr), m_vhd(nullptr), m_callback(callback) {
 
