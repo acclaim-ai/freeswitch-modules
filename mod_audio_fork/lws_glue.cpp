@@ -1235,7 +1235,7 @@ extern "C" {
   }
 
   switch_bool_t fork_frame(switch_core_session_t *session, switch_media_bug_t *bug) {
-    // first, so that no wait or encoding below is left out of the delay measured from it
+    // taken first, so the measured delay includes everything below
     const uint64_t received_us = drachtio::AudioPipe::wallClockUs();
     private_t* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
     size_t inuse = 0;

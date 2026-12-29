@@ -99,7 +99,7 @@ namespace drachtio {
     // queue an individual binary packet (e.g. OPUS frame) to be sent as a separate WS binary message
     void queueBinaryPacket(const uint8_t* data, size_t len, uint64_t received_us);
 
-    // wall clock, epoch us; not switch_time_now(), which is monotonic plus an offset from the last sync
+    // epoch us; switch_time_now() can drift from the wall clock
     static uint64_t wallClockUs(void);
 
     // no default constructor or copying
@@ -140,17 +140,15 @@ namespace drachtio {
       uint64_t received_us;
     };
 
-    // Timestamp header, big-endian: version u8, header length u8, reserved u16,
-    // receive time u64, send time u64 (both epoch us). Version 1 (tag v1.0.3) had no receive time.
+    // big-endian: version u8, header length u8, reserved u16, receive time u64, send time u64 (epoch us)
     static const uint8_t TS_HEADER_VERSION = 2;
     static const size_t TS_HEADER_LEN = 20;
 
-    // audio starts after the LWS_PRE bytes that lws_write() needs, and the timestamp header if it is on
+    // room for the LWS_PRE bytes lws_write() needs and the timestamp header
     size_t audioStartOffset(void) const {
       return LWS_PRE + m_ts_header_len;
     }
 
-    // buf holds len bytes of audio from audioStartOffset(); returns what lws_write() does
     int sendAudio(struct lws *wsi, uint8_t *buf, size_t len, uint64_t received_us);
 
     LwsState_t m_state;
