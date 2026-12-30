@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <ctime>
 #include <iostream>
 
 /* discard incoming text messages over the socket that are longer than this */
@@ -65,8 +66,13 @@ int AudioPipe::lws_callback(struct lws *wsi,
     case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER:
       {
         AudioPipe* ap = findPendingConnect(wsi);
+        unsigned char **p = (unsigned char **)in, *end = (*p) + len;
+        if (ap && ap->m_ts_header_len > 0) {
+          static_assert(TS_HEADER_VERSION < 10, "version is sent as a single digit");
+          const unsigned char version = '0' + TS_HEADER_VERSION;
+          if (lws_add_http_header_by_name(wsi, (const unsigned char *) "x-audio-fork-timestamp-header:", &version, 1, p, end)) return -1;
+        }
         if (ap && ap->hasBasicAuth()) {
-          unsigned char **p = (unsigned char **)in, *end = (*p) + len;
           char b[128];
           std::string username, password;
 
@@ -263,13 +269,10 @@ int AudioPipe::lws_callback(struct lws *wsi,
         {
           std::lock_guard<std::mutex> lk(ap->m_audio_mutex);
           if (!ap->m_binary_packet_queue.empty()) {
-            auto& packet = ap->m_binary_packet_queue.front();
-            size_t pktLen = packet.size();
-            std::vector<uint8_t> buf(pktLen + LWS_PRE);
-            memcpy(buf.data() + LWS_PRE, packet.data(), pktLen);
+            BinaryPacket packet = std::move(ap->m_binary_packet_queue.front());
             ap->m_binary_packet_queue.pop();
-            lws_write(wsi, buf.data() + LWS_PRE, pktLen, LWS_WRITE_BINARY);
-            if (gracefulShutdown || !ap->m_binary_packet_queue.empty() || ap->m_audio_buffer_write_offset > LWS_PRE) {
+            ap->sendAudio(wsi, packet.buf.data(), packet.buf.size() - ap->audioStartOffset(), packet.received_us);
+            if (gracefulShutdown || !ap->m_binary_packet_queue.empty() || ap->m_audio_buffer_write_offset > ap->audioStartOffset()) {
               lws_callback_on_writable(wsi);
             }
             return 0;
@@ -279,14 +282,14 @@ int AudioPipe::lws_callback(struct lws *wsi,
         // check for audio packets (PCM flat buffer)
         {
           std::lock_guard<std::mutex> lk(ap->m_audio_mutex);
-          if (ap->m_audio_buffer_write_offset > LWS_PRE) {
-            size_t datalen = ap->m_audio_buffer_write_offset - LWS_PRE;
-            int sent = lws_write(wsi, (unsigned char *) ap->m_audio_buffer + LWS_PRE, datalen, LWS_WRITE_BINARY);
+          if (ap->m_audio_buffer_write_offset > ap->audioStartOffset()) {
+            size_t datalen = ap->m_audio_buffer_write_offset - ap->audioStartOffset();
+            int sent = ap->sendAudio(wsi, ap->m_audio_buffer, datalen, ap->m_audio_buffer_received_us);
             if (sent < datalen) {
               switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,"AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_WRITEABLE %s attemped to send %lu only sent %d wsi %p..\n",
                 ap->m_uuid.c_str(), datalen, sent, wsi);
             }
-            ap->m_audio_buffer_write_offset = LWS_PRE;
+            ap->binaryWritePtrResetToZero();
             // only one write per callback: come back for the zero length frame
             if (gracefulShutdown) lws_callback_on_writable(wsi);
             return 0;
@@ -531,20 +534,23 @@ bool AudioPipe::deinitialize() {
 // instance members
 AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port, const char* path,
   int sslFlags, size_t bufLen, size_t minFreespace, const char* username, const char* password, char* bugname,
-  int bidirectional_audio_stream, notifyHandler_t callback) :
+  int bidirectional_audio_stream, bool timestamp_header, notifyHandler_t callback) :
   m_uuid(uuid), m_host(host), m_port(port), m_path(path), m_sslFlags(sslFlags),
-  m_audio_buffer_min_freespace(minFreespace), m_audio_buffer_max_len(bufLen), m_gracefulShutdown(false), m_gracefulShutdownFrameSent(false),
-  m_audio_buffer_write_offset(LWS_PRE), m_recv_buf(nullptr), m_recv_buf_ptr(nullptr), m_bugname(bugname),
-  m_state(LWS_CLIENT_IDLE), m_wsi(nullptr), m_vhd(nullptr), m_callback(callback) {
+  m_audio_buffer_min_freespace(minFreespace), m_gracefulShutdown(false), m_gracefulShutdownFrameSent(false),
+  m_audio_buffer_received_us(0), m_recv_buf(nullptr), m_recv_buf_ptr(nullptr), m_bugname(bugname),
+  m_state(LWS_CLIENT_IDLE), m_wsi(nullptr), m_vhd(nullptr), m_callback(callback),
+  m_ts_header_len(timestamp_header ? TS_HEADER_LEN : 0) {
 
   if (username && password) {
     m_username.assign(username);
     m_password.assign(password);
   }
   m_bidirectional_audio_stream = bidirectional_audio_stream;
+  m_audio_buffer_write_offset = audioStartOffset();
+  m_audio_buffer_max_len = bufLen + m_ts_header_len;
   m_audio_buffer = new uint8_t[m_audio_buffer_max_len];
-  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "AudioPipe %s CREATED live=%ld\n",
-    m_uuid.c_str(), ++g_audiopipe_live);
+  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "AudioPipe %s CREATED live=%ld timestamp_header=%s\n",
+    m_uuid.c_str(), ++g_audiopipe_live, timestamp_header ? "on" : "off");
 }
 AudioPipe::~AudioPipe() {
   switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "AudioPipe %s DESTROYED live=%ld\n",
@@ -593,17 +599,37 @@ void AudioPipe::bufferForSending(const char* text) {
 }
 
 void AudioPipe::unlockAudioBuffer() {
-  if (m_audio_buffer_write_offset > LWS_PRE) addPendingWrite(this);
+  if (m_audio_buffer_write_offset > audioStartOffset()) addPendingWrite(this);
   m_audio_mutex.unlock();
 }
 
-void AudioPipe::queueBinaryPacket(const uint8_t* data, size_t len) {
+void AudioPipe::queueBinaryPacket(const uint8_t* data, size_t len, uint64_t received_us) {
   if (m_state != LWS_CLIENT_CONNECTED) return;
+  std::vector<uint8_t> buf(audioStartOffset() + len);
+  memcpy(buf.data() + audioStartOffset(), data, len);
   {
     std::lock_guard<std::mutex> lk(m_audio_mutex);
-    m_binary_packet_queue.push(std::vector<uint8_t>(data, data + len));
+    m_binary_packet_queue.push(BinaryPacket{std::move(buf), received_us});
   }
   addPendingWrite(this);
+}
+
+uint64_t AudioPipe::wallClockUs() {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (uint64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+int AudioPipe::sendAudio(struct lws *wsi, uint8_t *buf, size_t len, uint64_t received_us) {
+  uint8_t *msg = buf + LWS_PRE;
+  if (m_ts_header_len > 0) {
+    msg[0] = TS_HEADER_VERSION;
+    msg[1] = TS_HEADER_LEN;
+    lws_ser_wu16be(msg + 2, 0);
+    lws_ser_wu64be(msg + 4, received_us);
+    lws_ser_wu64be(msg + 12, wallClockUs());
+  }
+  return lws_write(wsi, msg, m_ts_header_len + len, LWS_WRITE_BINARY);
 }
 
 void AudioPipe::close() {

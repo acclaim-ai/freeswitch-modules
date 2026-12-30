@@ -2,12 +2,14 @@
 #define __AUDIO_PIPE_HPP__
 
 #include <atomic>
+#include <cstdint>
 #include <string>
 #include <list>
 #include <mutex>
 #include <queue>
 #include <unordered_map>
 #include <thread>
+#include <vector>
 
 #include <libwebsockets.h>
 
@@ -47,7 +49,7 @@ namespace drachtio {
     // constructor
     AudioPipe(const char* uuid, const char* host, unsigned int port, const char* path, int sslFlags, 
       size_t bufLen, size_t minFreespace, const char* username, const char* password, char* bugname,
-      int bidirectional_audio, notifyHandler_t callback);
+      int bidirectional_audio, bool timestamp_header, notifyHandler_t callback);
     ~AudioPipe();  
 
     LwsState_t getLwsState(void) { return m_state; }
@@ -62,12 +64,13 @@ namespace drachtio {
     char * binaryWritePtr(void) { 
       return (char *) m_audio_buffer + m_audio_buffer_write_offset;
     }
-    void binaryWritePtrAdd(size_t len) {
+    void binaryWritePtrAdd(size_t len, uint64_t received_us) {
       m_audio_buffer_write_offset += len;
+      m_audio_buffer_received_us = received_us;
     }
-    // empties the buffer; audio starts after the LWS_PRE bytes that lws_write() needs for its header
+    // empties the buffer
     void binaryWritePtrResetToZero(void) {
-      m_audio_buffer_write_offset = LWS_PRE;
+      m_audio_buffer_write_offset = audioStartOffset();
     }
     void lockAudioBuffer(void) {
       m_audio_mutex.lock();
@@ -94,7 +97,10 @@ namespace drachtio {
     void close() ;
 
     // queue an individual binary packet (e.g. OPUS frame) to be sent as a separate WS binary message
-    void queueBinaryPacket(const uint8_t* data, size_t len);
+    void queueBinaryPacket(const uint8_t* data, size_t len, uint64_t received_us);
+
+    // epoch us; switch_time_now() can drift from the wall clock
+    static uint64_t wallClockUs(void);
 
     // no default constructor or copying
     AudioPipe() = delete;
@@ -129,6 +135,22 @@ namespace drachtio {
     
     bool connect_client(struct lws_per_vhost_data *vhd);
 
+    struct BinaryPacket {
+      std::vector<uint8_t> buf;  // audio from audioStartOffset()
+      uint64_t received_us;
+    };
+
+    // big-endian: version u8, header length u8, reserved u16, receive time u64, send time u64 (epoch us)
+    static const uint8_t TS_HEADER_VERSION = 2;
+    static const size_t TS_HEADER_LEN = 20;
+
+    // room for the LWS_PRE bytes lws_write() needs and the timestamp header
+    size_t audioStartOffset(void) const {
+      return LWS_PRE + m_ts_header_len;
+    }
+
+    int sendAudio(struct lws *wsi, uint8_t *buf, size_t len, uint64_t received_us);
+
     LwsState_t m_state;
     std::string m_uuid;
     std::string m_host;
@@ -144,6 +166,7 @@ namespace drachtio {
     size_t m_audio_buffer_max_len;
     size_t m_audio_buffer_write_offset;
     size_t m_audio_buffer_min_freespace;
+    uint64_t m_audio_buffer_received_us;    // of the newest frame in the buffer
     uint8_t* m_recv_buf;
     uint8_t* m_recv_buf_ptr;
     size_t m_recv_buf_len;
@@ -155,7 +178,8 @@ namespace drachtio {
     std::atomic<bool> m_gracefulShutdown;   // set by the API thread, read by the lws thread
     bool m_gracefulShutdownFrameSent;       // lws thread only
     bool m_bidirectional_audio_stream;
-    std::queue<std::vector<uint8_t>> m_binary_packet_queue;
+    std::queue<BinaryPacket> m_binary_packet_queue;
+    const size_t m_ts_header_len;           // 0 when the header is off
   };
 
 } // namespace drachtio
