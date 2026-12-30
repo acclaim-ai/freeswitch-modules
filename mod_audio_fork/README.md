@@ -135,7 +135,7 @@ With `AUDIO_FORK_TIMESTAMP_HEADER=true`, every outgoing binary message that carr
 
 - Both times are the host's wall clock (`CLOCK_REALTIME`), so comparing them with another host's clock depends on clock sync. The difference between them does not: it is the time the audio spent in the module.
 - The receive time is taken before the module encodes, resamples or queues the frame. What happens earlier, in the network or in FreeSWITCH's jitter buffer, is not in it.
-- A PCM message can hold several frames if the WebSocket was busy; an OPUS message holds one packet, stamped with the frame that completed it.
+- A PCM message can hold several frames if the WebSocket was busy; an OPUS message holds one packet, stamped with the frame that completed it. Frames that waited in FreeSWITCH's buffer, for example while the WebSocket was connecting, are stamped with the time they arrived, worked out from the audio behind them.
 - The zero length message of a graceful shutdown has no header.
 
 ### Build dependencies

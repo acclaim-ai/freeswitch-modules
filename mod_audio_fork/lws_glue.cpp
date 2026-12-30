@@ -1234,6 +1234,14 @@ extern "C" {
     return SWITCH_STATUS_SUCCESS;
   }
 
+  // Duration of the audio still waiting in the bug behind this frame: how much earlier it arrived.
+  static uint64_t bug_backlog_us(switch_media_bug_t *bug, const switch_frame_t& frame, int bug_channels) {
+    switch_size_t readp = 0, writep = 0;
+    switch_core_media_bug_inuse(bug, &readp, &writep);
+    const uint64_t frame_us = (uint64_t) frame.samples * 1000000 / frame.rate;
+    return readp * frame_us / (frame.datalen / bug_channels);
+  }
+
   switch_bool_t fork_frame(switch_core_session_t *session, switch_media_bug_t *bug) {
     // taken first, so the measured delay includes everything below
     const uint64_t received_us = drachtio::AudioPipe::wallClockUs();
@@ -1270,6 +1278,7 @@ extern "C" {
         int bug_channels = tech_pvt->channels;
         while (switch_core_media_bug_read(bug, &frame, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
           if (frame.datalen) {
+            const uint64_t frame_received_us = received_us - bug_backlog_us(bug, frame, bug_channels);
             int16_t *pcm_data = (int16_t*)frame.data;
             int pcm_samples = frame.datalen / (int)sizeof(int16_t); /* total interleaved samples */
 
@@ -1316,7 +1325,7 @@ extern "C" {
                 int opus_bytes = opus_encode((OpusEncoder*)tech_pvt->opus_encoder,
                   tech_pvt->opus_encode_buf, OPUS_FRAME_SAMPLES, opus_pkt, sizeof(opus_pkt));
                 if (opus_bytes > 0) {
-                  pAudioPipe->queueBinaryPacket(opus_pkt, opus_bytes, received_us);
+                  pAudioPipe->queueBinaryPacket(opus_pkt, opus_bytes, frame_received_us);
                 } else if (opus_bytes < 0) {
                   switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                     "(%u) OPUS encode error: %s\n", tech_pvt->id, opus_strerror(opus_bytes));
